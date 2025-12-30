@@ -18,6 +18,8 @@ import numpy as np
 import cv2 as cv
 import math
 import argparse
+import pytesseract
+from collections import deque, Counter
 
 ############ Add argument parser for command line arguments ############
 parser = argparse.ArgumentParser(
@@ -28,8 +30,8 @@ parser.add_argument('--input',
                     help='Path to input image or video file. Skip this argument to capture frames from a camera.')
 parser.add_argument('--model', '-m', required=True,
                     help='Path to a binary .pb file contains trained detector network.')
-parser.add_argument('--ocr', default="crnn.onnx",
-                    help="Path to a binary .pb or .onnx file contains trained recognition network", )
+parser.add_argument('--ocr', default="tesseract",
+                    help="OCR method to use: 'tesseract' for Tesseract OCR", )
 parser.add_argument('--width', type=int, default=320,
                     help='Preprocess input image by resizing to a specific width. It should be multiple by 32.')
 parser.add_argument('--height', type=int, default=320,
@@ -42,6 +44,30 @@ args = parser.parse_args()
 
 
 ############ Utility functions ############
+
+# Text smoothing buffer for temporal consistency
+text_buffer = {}
+BUFFER_SIZE = 3  # Keep last 3 recognized texts for each box
+
+def smooth_text_recognition(box_id, recognized_text):
+    """
+    Smooth text recognition by keeping a buffer of recent recognitions
+    and only updating when the same text appears multiple times
+    """
+    if box_id not in text_buffer:
+        text_buffer[box_id] = deque(maxlen=BUFFER_SIZE)
+    
+    if recognized_text.strip():  # Only add non-empty text
+        text_buffer[box_id].append(recognized_text.strip())
+    
+    # Return the most common text from the buffer
+    if text_buffer[box_id]:
+        text_counts = Counter(text_buffer[box_id])
+        most_common = text_counts.most_common(1)[0][0]
+        return most_common
+    return ""
+
+
 
 def fourPointsTransform(frame, vertices):
     vertices = np.asarray(vertices)
@@ -142,7 +168,11 @@ def main():
 
     # Load network
     detector = cv.dnn.readNet(modelDetector)
-    recognizer = cv.dnn.readNet(modelRecognition)
+    # Use Tesseract for OCR instead of neural network model
+    if modelRecognition.lower() == "tesseract":
+        recognizer = "tesseract"
+    else:
+        recognizer = None
 
     # Create a new named window
     kWinName = "EAST: An Efficient and Accurate Scene Text Detector"
@@ -186,8 +216,13 @@ def main():
         # Apply NMS
         indices = cv.dnn.NMSBoxesRotated(boxes, confidences, confThreshold, nmsThreshold)
         for i in indices:
+            # Handle different OpenCV versions - indices might be a list of lists or a flat list
+            if isinstance(i, (list, tuple)) and len(i) > 0:
+                box_idx = i[0]
+            else:
+                box_idx = i
             # get 4 corners of the rotated rect
-            vertices = cv.boxPoints(boxes[i[0]])
+            vertices = cv.boxPoints(boxes[box_idx])
             # scale the bounding box coordinates based on the respective ratios
             for j in range(4):
                 vertices[j][0] *= rW
@@ -195,27 +230,40 @@ def main():
 
 
             # get cropped image using perspective transform
-            if modelRecognition:
+            if recognizer == "tesseract":
                 cropped = fourPointsTransform(frame, vertices)
-                cropped = cv.cvtColor(cropped, cv.COLOR_BGR2GRAY)
-
-                # Create a 4D blob from cropped image
-                blob = cv.dnn.blobFromImage(cropped, size=(100, 32), mean=127.5, scalefactor=1 / 127.5)
-                recognizer.setInput(blob)
-
-                # Run the recognition model
+                
+                # Check minimum size for OCR
+                h, w = cropped.shape[:2]
+                if w < 20 or h < 10:
+                    continue  # Skip too small regions
+                
+                # Upscale the cropped image for better OCR (Tesseract works better with larger images)
+                scale_factor = 3
+                cropped_upscaled = cv.resize(cropped, (w * scale_factor, h * scale_factor), interpolation=cv.INTER_CUBIC)
+                
+                # Use Tesseract OCR for text recognition
                 tickmeter.start()
-                result = recognizer.forward()
+                raw_text = pytesseract.image_to_string(cropped_upscaled, config='--psm 8 --dpi 300').strip()
                 tickmeter.stop()
 
-                # decode the result into text
-                wordRecognized = decodeText(result)
-                cv.putText(frame, wordRecognized, (int(vertices[1][0]), int(vertices[1][1])), cv.FONT_HERSHEY_SIMPLEX,
-                           0.5, (255, 0, 0))
+                # Filter out poor quality text
+                if len(raw_text) < 3 or not any(c.isalpha() for c in raw_text):
+                    continue  # Skip short or non-alphabetic text
+
+                # Smooth the text recognition over multiple frames
+                smoothed_text = smooth_text_recognition(box_idx, raw_text)
+
+                # Display recognized text
+                if smoothed_text:
+                    # Print to console for debugging
+                    print(f"Detected Text: {smoothed_text}")
+                    cv.putText(frame, smoothed_text, (int(vertices[1][0]), int(vertices[1][1])), cv.FONT_HERSHEY_SIMPLEX,
+                               0.5, (255, 0, 0))
 
             for j in range(4):
-                p1 = (vertices[j][0], vertices[j][1])
-                p2 = (vertices[(j + 1) % 4][0], vertices[(j + 1) % 4][1])
+                p1 = (int(vertices[j][0]), int(vertices[j][1]))
+                p2 = (int(vertices[(j + 1) % 4][0]), int(vertices[(j + 1) % 4][1]))
                 cv.line(frame, p1, p2, (0, 255, 0), 1)
 
         # Put efficiency information
